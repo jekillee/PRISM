@@ -5,6 +5,29 @@ All notable changes to PRISM will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.7] - 2026-12-09
+
+### Fixed — Mirnov archive time base drifted by milliseconds (n-mode)
+- The MDS+ Mirnov time base was cast to **float32**, which cannot resolve 0.5 µs (2 MHz) sampling beyond t ≈ 4 s. The NAS auto-archive then stored `dt` estimated from that float32 time (`5.0008e-7` instead of `5e-7`), so the archived time `t0 + dt·i` ran ahead of MDS+ by ~1.7e-4·(t − t0): **+1.4 ms at 8 s, up to +16.6 ms** on a 100 s pulse. 176 of the 177 files in `/PRISM/mirnov_archive` were affected (median +2.7 ms at shot end).
+- Fix: time bases stay float64; the writer takes `dt` from the end points; the archive reader snaps a stored `dt` to the nominal digitizer value ({1, 2, 2.5, 4, 5}×10ᵏ, within 0.2 %), which repairs the existing archives on read without rewriting the shared files. Verified against MDS+ `dim_of` on shots 13665 … 43231 (5 µs / 1 µs / 0.5 µs eras): archive − MDS+ now 0 (was up to 16.6 ms).
+- The n-mode FFT sampling interval was also estimated from the float32 time (`time[100] − time[0]`), off by −0.8 … +0.1 % depending on the window; it is now exact (e.g. 20000 pts per 10 ms window at 2 MHz, Δf = 100.000 Hz). n-mode results therefore shift slightly vs v2.6.6 (window times by tens of µs, frequency axis by < 1 %).
+- Batch n-mode results cached in `~/prism_results/nmode/` before v2.6.7 are not recomputed automatically; rerun with `overwrite=True` if timing matters.
+
+### Changed — EFIT mapping 7–15× faster (non-realtime trees)
+- **EFIT Mapping** (Ion/Electron/MSE Profile) mapped every EFIT time slice in a per-slice Python loop (`interp2d` + an O(nw²) q-integral), even when only one timepoint was selected. Offline trees (`efit01`/`efit04`: 129×129 grid, 10 ms slices) were therefore far slower than `efitrt1` (33×33, ~28 ms). All slices are now mapped at once (vectorized): measured on nkstar, `efit01` #23879 9.1 s → 0.7 s, `efit04` 4.1 s → 0.3 s, `efitrt1` 1.8 s → 0.1 s. Results unchanged (ψ_N, ρ_pol, ρ_tor identical to v2.6.6 within float32 precision, ~1e-7).
+- The BiProfile EFIT ψ_N(R) / midplane B_p loader uses the same vectorized midplane mapping (shared `midplane_psi_n`).
+- Removes the remaining uses of `scipy.interpolate.interp2d` (deprecated; removed in SciPy ≥ 1.14).
+
+### Changed — README condensed (352 → 164 lines)
+- Batch-API details (multi-shot runs, caching, `sys.path` use, in-memory compute) moved to the new [docs/batch_api.md](docs/batch_api.md); README keeps a short example. Merged the duplicate install-command list into Usage, the two external-user sections into one, and the `vendor/` section into Requirements. Directory Structure is now folder-level, and a Documentation section links the manual and guides.
+
+### Changed — Launcher finds its own install directory
+- `run_prism.sh` now sets `PRISM_HOME` from its own resolved location (`readlink -f`) instead of a per-host hard-coded path, so one launcher runs production, `PRISM_dev`, or a release copy on both nkstar and ukstar; `run_prism_dev.sh` is no longer needed. Non-nkstar/ukstar hosts are still refused. `/usr/local/bin/prism` (root symlink to `.../PRISM/run_prism.sh`) is unchanged.
+- The launcher's executable bit is now recorded in git (`100755`), and a new `.gitattributes` forces LF for `*.sh`, so a launcher copied from a Windows checkout no longer arrives non-executable or with CRLF (`bad interpreter`).
+
+### Notes — ρ_tor definition (no change)
+- ρ_tor stays `sqrt(Φ/Φ_b)` with Φ = ∫ q dψ from `\qpsi`. Against a direct 2D toroidal-flux integral (∫F/R dA, converged < 1e-4) it is accurate to ≤ 0.002 (0.0004 on 129×129), closer than EFIT's own `\RHOVN` (≤ 0.004, used by OMFITprofiles), so `\RHOVN` is not adopted.
+
 ## [2.6.6] - 2026-08-21
 
 ### Fixed — Neutron Time Trace tab crashed on open

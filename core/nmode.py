@@ -153,7 +153,9 @@ def _load_single_channel(args):
         mds.openTree('kstar', shot)
         mds.get(f'SetTimeContext({tmin},{tmax},)').data()
         data = np.array(mds.get(f'\\{name}').data(), dtype=np.float32) * sign
-        time_arr = np.array(mds.get(f'dim_of(\\{name})').data(), dtype=np.float32)
+        # Keep the time base in float64: float32 cannot resolve 0.5 us sampling
+        # beyond t ~ 4 s (ulp ~ 0.5 us), which corrupted dt and the archive timebase.
+        time_arr = np.array(mds.get(f'dim_of(\\{name})').data(), dtype=np.float64)
         mds.get('SetTimeContext(,,)').data()
         mds.closeTree('kstar', shot)
 
@@ -236,12 +238,33 @@ def _set_archive_attrs(f, shot, year, mds_server):
     f.attrs['created_by'] = getpass.getuser()
 
 
+def _snap_dt(dt, rtol=2e-3):
+    """Snap a sampling interval to the nominal digitizer value {1, 2, 2.5, 4, 5} x 10^k
+    when within ``rtol``; otherwise return it unchanged.
+
+    Archives written before v2.6.7 stored dt estimated from a float32 time base
+    (e.g. 5.0008e-7 instead of 5e-7), so ``t0 + dt*i`` drifted from the MDS+ time
+    by ~1.7e-4 * (t - t0): ~1.4 ms at 8 s, up to ~17 ms on long pulses. float32
+    rounding keeps that estimate within ~1.2e-3 of the true value, and nominal
+    values are >= 25 % apart, so the snap is unambiguous.
+    """
+    if not np.isfinite(dt) or dt <= 0:
+        return dt
+    k = np.floor(np.log10(dt))
+    for m in (1.0, 2.0, 2.5, 4.0, 5.0, 10.0):
+        nominal = m * 10.0 ** k
+        if abs(dt / nominal - 1.0) <= rtol:
+            return float(nominal)
+    return dt
+
+
 def _write_channel(f, name, raw, t, comp):
     """Write one raw (polarity-free) channel as int16 + scale/timebase attrs."""
     raw = np.asarray(raw)
     n = raw.size
+    t = np.asarray(t, dtype=np.float64)
     t0 = float(t[0])
-    dt = float((t[100] - t[0]) / 100.0) if n > 100 else float((t[-1] - t[0]) / max(n - 1, 1))
+    dt = _snap_dt(float((t[-1] - t[0]) / max(n - 1, 1)))
     m = float(np.max(np.abs(raw))) or 1.0
     scale = m / 32767.0
     q = np.round(raw / scale).astype(np.int16)
@@ -348,7 +371,8 @@ def _read_mirnov_archive(shot, tmin, tmax, archive_dir, config):
                 if name not in f:
                     continue
                 ds = f[name]
-                t0 = float(ds.attrs['t0']); dt = float(ds.attrs['dt'])
+                t0 = float(ds.attrs['t0'])
+                dt = _snap_dt(float(ds.attrs['dt']))   # repairs pre-v2.6.7 float32-estimated dt
                 n = int(ds.attrs['n']); scale = float(ds.attrs['scale'])
                 i0 = 0 if tmin is None else max(0, int(np.floor((tmin - t0) / dt)))
                 i1 = n if tmax is None else min(n, int(np.ceil((tmax - t0) / dt)) + 1)
@@ -356,7 +380,7 @@ def _read_mirnov_archive(shot, tmin, tmax, archive_dir, config):
                     i0, i1 = 0, n
                 raw = ds[i0:i1].astype(np.float32)
                 data = raw * np.float32(scale) * np.float32(sign)
-                time_arr = (t0 + dt * np.arange(i0, i1)).astype(np.float32)
+                time_arr = t0 + dt * np.arange(i0, i1, dtype=np.float64)
                 results.append({'name': name, 'angle': angle, 'sign': sign,
                                 'data': data, 'time': time_arr,
                                 'n_points': len(data), 'error': None})
@@ -532,7 +556,7 @@ def load_mirnov_data(shot, tmin, tmax, *, mds_server=None, archive_dir=None, aut
     print(f"[n-Mode]   Aligned {len(signals)} channels to common time grid")
 
     mirnov = MirnovData()
-    mirnov.time = np.array(time_arr, dtype=np.float32)
+    mirnov.time = np.array(time_arr, dtype=np.float64)   # float64: see _load_single_channel
     mirnov.signals = np.array(signals, dtype=np.float32)
     mirnov.positions = np.array(valid_angles)
     mirnov.channel_names = valid_names
@@ -561,7 +585,8 @@ def calculate_fft(mirnov, t_interval, integrate=False, run_detrend=True, tmin=No
         signals = signals[:, idx_start:idx_end]
 
     n_points = signals.shape[1]
-    dt = (time[100] - time[0]) / 100.0
+    time = np.asarray(time, dtype=np.float64)
+    dt = _snap_dt(float((time[-1] - time[0]) / max(n_points - 1, 1)))
     fs = 1.0 / dt
 
     # Window the record into q intervals of p samples. p is fixed to the

@@ -171,8 +171,8 @@ def load_efit_psin(shot_number, efit_tree='EFIT01'):
     \\mw (linspace 0→1). Scalars are interpolated to EFIT time.
     """
     from MDSplus import Connection
-    from scipy.interpolate import interp2d
     from config.app_config import AppConfig
+    from data_loaders.efit_loader import midplane_psi_n
 
     mds = Connection(AppConfig().MDS_IP)
     mds.openTree(efit_tree, shot_number)
@@ -189,13 +189,7 @@ def load_efit_psin(shot_number, efit_tree='EFIT01'):
         psirz = mds.get('\\psirz').data()
 
         n_time = len(time_arr)
-        n_r = len(r_grid)
-        psin_all = np.zeros((n_time, n_r))
-
-        for t in range(n_time):
-            f = interp2d(r_grid, z_grid, psirz[t])
-            psi_z0 = f(r_grid, 0).flatten()
-            psin_all[t] = (psi_z0 - simag[t]) / (sibry[t] - simag[t])
+        psin_all = midplane_psi_n(r_grid, z_grid, psirz, simag, sibry)
 
         # Equilibrium 1D profiles + scalars for derived quantities
         try:
@@ -310,12 +304,10 @@ def load_efit_psin(shot_number, efit_tree='EFIT01'):
         # Midplane B_p(R) at z=0 from numerical derivative of ψ:
         #   B_p ≈ B_z(z=0) = (1/R) · dψ/dR
         #   dψ/dR = (sibry - simag) · d(ψ_N)/dR
-        Bp_z0 = np.zeros((n_time, n_r))
-        for t in range(n_time):
-            dpsin_dR = np.gradient(psin_all[t], r_grid)
-            dpsi_dR = (sibry[t] - simag[t]) * dpsin_dR
-            with np.errstate(divide='ignore', invalid='ignore'):
-                Bp_z0[t] = dpsi_dR / r_grid
+        dpsin_dR = np.gradient(psin_all, np.asarray(r_grid, dtype=float), axis=1)
+        dpsi_dR = (np.asarray(sibry, dtype=float) - np.asarray(simag, dtype=float))[:, None] * dpsin_dR
+        with np.errstate(divide='ignore', invalid='ignore'):
+            Bp_z0 = dpsi_dR / np.asarray(r_grid, dtype=float)[None, :]
 
         return {
             'time': time_arr, 'r_grid': r_grid, 'psin': psin_all,

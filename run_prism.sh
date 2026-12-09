@@ -11,14 +11,15 @@
 # Author: Jekil Lee (jklee@kfe.re.kr)
 #
 
-# Detect server and set paths accordingly
-SERVER_HOST=$(hostname)
+# PRISM_HOME = the directory this script really lives in, with every symlink
+# resolved (/usr/local/bin/prism -> .../PRISM/run_prism.sh -> releases/vX/...).
+# The same file therefore runs production, PRISM_dev, or any release copy on
+# either server, and a running session stays pinned to the release it started
+# from even if PRISM is switched to a new release meanwhile.
+PRISM_HOME="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 
-if [[ "$SERVER_HOST" == nkstar* ]]; then
-    PRISM_HOME="/home/users/jklee/PRISM"
-elif [[ "$SERVER_HOST" == ukstar* ]]; then
-    PRISM_HOME="/UKSTAR_HOME/jklee/PRISM"
-else
+SERVER_HOST=$(hostname)
+if [[ "$SERVER_HOST" != nkstar* && "$SERVER_HOST" != ukstar* ]]; then
     echo "========================================================"
     echo "  PRISM: Unknown server '$SERVER_HOST'"
     echo "  PRISM is configured for nkstar and ukstar only."

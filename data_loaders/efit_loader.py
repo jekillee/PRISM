@@ -3,6 +3,59 @@ EFIT equilibrium data loader
 Supports both 1D profile mapping and 2D poloidal cross-section data
 """
 
+import numpy as np
+
+
+def midplane_psi_n(r_grid, z_grid, psirz, simag, sibry, z0=0.0):
+    """psi_N(t, R) on the R grid at Z = z0 for all time slices at once.
+
+    Linear interpolation in Z between the two bracketing grid rows (exact when
+    z0 is a grid row), i.e. the same result as scipy ``interp2d(kind='linear')``
+    evaluated at the R grid points. ``psirz`` has shape (n_time, n_z, n_r).
+    """
+    z = np.asarray(z_grid, dtype=float)
+    if z[0] > z[-1]:
+        z = z[::-1]
+        psirz = psirz[:, ::-1, :]
+    j = int(np.clip(np.searchsorted(z, z0) - 1, 0, len(z) - 2))
+    w = (z0 - z[j]) / (z[j + 1] - z[j])
+    # Only the two bracketing rows are cast to float64 (avoids copying the full cube)
+    psi_z0 = ((1.0 - w) * np.asarray(psirz[:, j, :], dtype=float)
+              + w * np.asarray(psirz[:, j + 1, :], dtype=float))
+    simag = np.asarray(simag, dtype=float)[:, None]
+    sibry = np.asarray(sibry, dtype=float)[:, None]
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return (psi_z0 - simag) / (sibry - simag)
+
+
+def rho_tor_from_qpsi(qpsi):
+    """Normalized toroidal rho on a uniform psi_N grid (0..1, len = qpsi.shape[1])
+    for every time slice: rho_tor = sqrt(Phi/Phi_b), Phi = cumulative ∫ q dpsi_N.
+
+    The boundary q (log-divergent at a separatrix) is replaced by a linear
+    extrapolation of the two preceding points. Checked against a direct 2D
+    toroidal-flux integral (∫F/R dA): agrees within ~1e-3, closer than \\RHOVN.
+    """
+    q = np.array(qpsi, dtype=float)
+    q[:, -1] = 2.0 * q[:, -2] - q[:, -3]
+    dx = 1.0 / (q.shape[1] - 1)
+    phi = np.zeros_like(q)
+    phi[:, 1:] = np.cumsum(0.5 * (q[:, 1:] + q[:, :-1]) * dx, axis=1)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return np.sqrt(phi / phi[:, -1:])
+
+
+def interp_uniform_rows(x_new, y):
+    """Row-wise linear interpolation (with linear extrapolation at both ends) of
+    ``y`` (n_time, n) sampled on a uniform grid 0..1 at points ``x_new`` (n_time, m)."""
+    n = y.shape[1]
+    s = np.asarray(x_new, dtype=float) * (n - 1)
+    idx = np.clip(np.floor(np.nan_to_num(s, nan=0.0, posinf=n, neginf=0.0)), 0, n - 2).astype(int)
+    frac = s - idx
+    lo = np.take_along_axis(y, idx, axis=1)
+    hi = np.take_along_axis(y, idx + 1, axis=1)
+    return lo + frac * (hi - lo)
+
 
 class EFITLoader:
     """Loader for EFIT equilibrium data"""
@@ -51,10 +104,12 @@ class EFITLoader:
             return None
 
     def load_efit_data(self, shot_number, efit_tree=None):
-        """Load EFIT equilibrium data for 1D profile mapping (R -> psi_n, rho)"""
-        import numpy as np
+        """Load EFIT equilibrium data for 1D profile mapping (R -> psi_n, rho).
+
+        All time slices are mapped at once (vectorized); psi_n/rho_pol/rho_tor
+        are (n_time, n_R) arrays, so ``efit_data.psi_n[time_idx]`` is one profile.
+        """
         from MDSplus import Connection
-        from scipy.interpolate import interp1d, interp2d
         from core.data_structures import EFITData
 
         if efit_tree is None:
@@ -69,7 +124,6 @@ class EFITLoader:
             if efit_tree not in ['efitrt1', 'efitrt2']:
                 time_arr = time_arr / 1e3
             
-            nw = int(mds.get('\\mw').data()[0])
             r_grid = mds.get('\\r').data()
             z_grid = mds.get('\\z').data()
             
@@ -79,20 +133,10 @@ class EFITLoader:
             qpsi = mds.get('\\qpsi').data()
             
             mds.closeTree(efit_tree, shot_number)
-            
-            psi_for_qpsi = np.linspace(0, 1.0, nw)
-            psi_n_frames, rho_pol_frames, rho_tor_frames = [], [], []
-            
-            for t in range(len(time_arr)):
-                psi_n, rho_pol, rho_tor = self._process_efit_frame(
-                    r_grid, z_grid, psi_rz[t], simag[t], sibry[t], 
-                    qpsi[t], psi_for_qpsi, nw
-                )
-                psi_n_frames.append(psi_n)
-                rho_pol_frames.append(rho_pol)
-                rho_tor_frames.append(rho_tor)
-            
-            return EFITData(time_arr, r_grid, psi_n_frames, rho_pol_frames, rho_tor_frames)
+
+            psi_n, rho_pol, rho_tor = self._map_midplane(
+                r_grid, z_grid, psi_rz, simag, sibry, qpsi)
+            return EFITData(time_arr, r_grid, psi_n, rho_pol, rho_tor)
             
         except Exception as e:
             raise RuntimeError(f"Failed to load EFIT data for shot {shot_number} from {efit_tree}: {str(e)}")
@@ -149,31 +193,20 @@ class EFITLoader:
         except Exception as e:
             raise RuntimeError(f"Failed to load 2D EFIT data for shot {shot_number} from {efit_tree}: {str(e)}")
     
-    def _process_efit_frame(self, r_grid, z_grid, psi_rz, simag, sibry, qpsi, psi_for_qpsi, nw):
-        """Process a single EFIT time frame for 1D profile mapping"""
-        import numpy as np
-        from scipy.interpolate import interp1d, interp2d
+    @staticmethod
+    def _map_midplane(r_grid, z_grid, psirz, simag, sibry, qpsi):
+        """Midplane (Z=0) psi_n, rho_pol, rho_tor vs R for all time slices.
 
-        interp_psi_rz = interp2d(r_grid, z_grid, psi_rz)
-        psi_rz_z0 = interp_psi_rz(r_grid, 0)
-        psi_n = (psi_rz_z0 - simag) / (sibry - simag)
-        
-        rho_pol = np.sqrt(psi_n)
-        
-        interp_qpsi = interp1d(psi_for_qpsi[:-1], qpsi[:-1], fill_value='extrapolate')
-        
-        phi = np.zeros(nw)
-        for i in range(nw-1):
-            phi[i+1] = np.trapz(interp_qpsi(psi_for_qpsi)[0:i+2], x=psi_for_qpsi[0:i+2])
-        
-        rho_tor_from_qpsi = np.sqrt(phi / phi[-1])
-        interp_rho_tor = interp1d(psi_for_qpsi, rho_tor_from_qpsi, fill_value='extrapolate')
-        rho_tor = interp_rho_tor(psi_n)
-        
-        # Handle HFS (High Field Side)
-        hfs_indices = [i for i in range(len(psi_n)) if i > 0 and psi_n[i] < psi_n[i-1]]
-        psi_n[hfs_indices] = -psi_n[hfs_indices]
-        rho_pol[hfs_indices] = -rho_pol[hfs_indices]
-        rho_tor[hfs_indices] = -rho_tor[hfs_indices]
-        
-        return psi_n, rho_pol, rho_tor
+        Returns three (n_time, n_R) arrays. HFS points (where psi_n decreases
+        with R, i.e. inboard of the axis) are given a negative sign.
+        """
+        psi_n = midplane_psi_n(r_grid, z_grid, psirz, simag, sibry)
+        with np.errstate(invalid='ignore'):
+            rho_pol = np.sqrt(psi_n)
+        rho_tor = interp_uniform_rows(psi_n, rho_tor_from_qpsi(qpsi))
+
+        # Handle HFS (High Field Side): psi_n[i] < psi_n[i-1]
+        sign = np.ones_like(psi_n)
+        with np.errstate(invalid='ignore'):
+            sign[:, 1:][psi_n[:, 1:] < psi_n[:, :-1]] = -1.0
+        return psi_n * sign, rho_pol * sign, rho_tor * sign
