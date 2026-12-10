@@ -1,0 +1,167 @@
+#!/bin/bash
+#
+# prism-deploy — stage, test, and release PRISM on nkstar + ukstar from this Mac.
+#
+#   tools/prism-deploy stage [REF]     put a commit (default HEAD) into PRISM_dev on
+#                                      BOTH servers; then test it by hand:
+#                                        nkstar: /home/users/jklee/PRISM_dev/run_prism.sh
+#                                        ukstar: /UKSTAR_HOME/jklee/PRISM_dev/run_prism.sh
+#   tools/prism-deploy status          dev / prod / releases on both servers
+#   tools/prism-deploy prod TAG        release TAG; refused unless TAG is the commit
+#                                      staged on both servers, VERSION matches TAG,
+#                                      and you confirm you tested it on both
+#   tools/prism-deploy rollback [TAG]  point production back (default: previous release)
+#   tools/prism-deploy migrate         one-time: turn the hand-deployed PRISM
+#                                      directory into prism_releases/v<VERSION> + symlink
+#   tools/prism-deploy github TAG [--dry-run]
+#                                      push master + TAG to GitHub, only once TAG is
+#                                      production on both servers
+#
+# Typical release:
+#   git commit ...                       (VERSION, CHANGELOG updated)
+#   tools/prism-deploy stage             -> test on nkstar and ukstar
+#   (fix, commit, stage again as needed)
+#   git tag -a v2.6.8 -m v2.6.8
+#   tools/prism-deploy prod v2.6.8
+#   tools/prism-deploy github v2.6.8
+#
+# Files reach the servers from `git archive`, i.e. exactly the committed tree:
+# uncommitted edits and untracked files are never deployed. Permissions and
+# the launcher are fixed and checked on the server (tools/prism-deploy-remote.sh),
+# so nothing needs a manual chmod.
+#
+set -euo pipefail
+
+SERVERS="nkstar ukstar"
+base_of() {
+    case $1 in
+        nkstar) echo "${PRISM_DEPLOY_NKSTAR_BASE:-/home/users/jklee}" ;;
+        ukstar) echo "${PRISM_DEPLOY_UKSTAR_BASE:-/UKSTAR_HOME/jklee}" ;;
+        *) echo "unknown server $1" >&2; exit 1 ;;
+    esac
+}
+KEEP_RELEASES=3
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=$(git -C "$HERE" rev-parse --show-toplevel)
+REMOTE="$HERE/prism-deploy-remote.sh"
+
+die() { echo "prism-deploy: $*" >&2; exit 1; }
+# One multiplexed ssh connection per server for the whole run: the servers'
+# sshd drops clients that open many connections in a short time.
+SSH_OPTS=(-o ControlMaster=auto -o "ControlPath=$HOME/.ssh/prism-deploy-%C" -o ControlPersist=120)
+remote() {  # <server> <command> [args...]
+    local s=$1; shift
+    local q=""
+    for a in "$@"; do q+=" $(printf '%q' "$a")"; done
+    ssh "${SSH_OPTS[@]}" "$s" "bash -s --$q" < "$REMOTE"
+}
+version_at() {  # <commit>
+    git -C "$REPO" show "$1:config/app_config.py" | sed -n 's/^VERSION *= *"\(.*\)".*/\1/p'
+}
+tag_commit() {  # <tag>
+    git -C "$REPO" rev-parse -q --verify "refs/tags/$1^{commit}" \
+        || die "tag $1 not found (create it: git tag -a $1 -m $1 <commit>)"
+}
+confirm() {  # <prompt> <word the user must type>
+    local ans
+    printf '%s\n  type %s to continue: ' "$1" "$2"
+    read -r ans
+    [ "$ans" = "$2" ] || die "cancelled"
+}
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+
+stage)
+    ref=${1:-HEAD}
+    commit=$(git -C "$REPO" rev-parse -q --verify "$ref^{commit}") || die "unknown ref $ref"
+    ver=$(version_at "$commit")
+    [ -n "$ver" ] || die "cannot read VERSION at $ref"
+    desc=$(git -C "$REPO" describe --tags --always "$commit")
+    if [ "$ref" = HEAD ] && [ -n "$(git -C "$REPO" status --porcelain)" ]; then
+        echo "note: uncommitted changes in $REPO are NOT staged (only commit ${commit:0:7})"
+    fi
+    echo "staging $desc (${commit:0:7}, VERSION $ver) to: $SERVERS"
+    for s in $SERVERS; do
+        b=$(base_of "$s")
+        inc="$b/.prism_incoming"
+        git -C "$REPO" archive --format=tar "$commit" \
+            | ssh "${SSH_OPTS[@]}" "$s" "rm -rf '$inc' && mkdir -p '$inc' && tar -xf - -C '$inc'"
+        remote "$s" stage "$b" "$inc" "$commit" "$desc" "$ver" "$(whoami)@$(hostname -s)"
+    done
+    echo
+    echo "test by hand on both servers:"
+    for s in $SERVERS; do echo "  $s: $(base_of "$s")/PRISM_dev/run_prism.sh"; done
+    ;;
+
+status)
+    for s in $SERVERS; do
+        echo "$s ($(base_of "$s"))"
+        remote "$s" status "$(base_of "$s")" || echo "  (unreachable)"
+    done
+    echo "local: $(git -C "$REPO" describe --tags --always HEAD) ($(git -C "$REPO" rev-parse --short HEAD))$( [ -n "$(git -C "$REPO" status --porcelain)" ] && echo ', uncommitted changes')"
+    ;;
+
+prod)
+    tag=${1:-}; [ -n "$tag" ] || die "usage: prism-deploy prod TAG"
+    commit=$(tag_commit "$tag")
+    ver=$(version_at "$commit")
+    [ "v$ver" = "$tag" ] || die "VERSION at $tag is '$ver' (expected ${tag#v}); bump config/app_config.py"
+    for s in $SERVERS; do
+        dc=$(remote "$s" devcommit "$(base_of "$s")")
+        [ "$dc" = "$commit" ] || die "$s PRISM_dev is at '${dc:0:7}', not $tag (${commit:0:7}); run: prism-deploy stage $tag, then test"
+    done
+    confirm "$tag (${commit:0:7}) is staged on nkstar and ukstar.
+Did you test it on BOTH servers' PRISM_dev?" "$tag"
+    for s in $SERVERS; do remote "$s" prepare "$(base_of "$s")" "$tag" "$commit"; done
+    for s in $SERVERS; do remote "$s" switch "$(base_of "$s")" "$tag"; done
+    for s in $SERVERS; do remote "$s" prune "$(base_of "$s")" "$KEEP_RELEASES"; done
+    echo
+    echo "production is $tag on both servers. Next: tools/prism-deploy github $tag"
+    ;;
+
+rollback)
+    tag=${1:-}
+    if [ -z "$tag" ]; then
+        for s in $SERVERS; do
+            p=$(remote "$s" previous "$(base_of "$s")")
+            [ -n "$p" ] || die "$s has no previous release recorded"
+            [ -z "$tag" ] || [ "$tag" = "$p" ] || die "previous release differs ($tag vs $s: $p); give TAG explicitly"
+            tag=$p
+        done
+    fi
+    confirm "Switch production on $SERVERS back to $tag?" "$tag"
+    for s in $SERVERS; do remote "$s" switch "$(base_of "$s")" "$tag"; done
+    ;;
+
+migrate)
+    for s in $SERVERS; do
+        echo "$s"; remote "$s" status "$(base_of "$s")"
+    done
+    confirm "Move each server's PRISM directory to prism_releases/v<VERSION> and replace it
+with a symlink (same path, same files; /usr/local/bin/prism keeps working)?" migrate
+    for s in $SERVERS; do remote "$s" migrate "$(base_of "$s")"; done
+    ;;
+
+github)
+    tag=${1:-}; [ -n "$tag" ] || die "usage: prism-deploy github TAG"
+    commit=$(tag_commit "$tag")
+    for s in $SERVERS; do
+        pc=$(remote "$s" prodcommit "$(base_of "$s")")
+        [ "$pc" = "$commit" ] || die "$s production is not $tag (it is $(echo "${pc:-unknown}" | cut -c1-7)); run prism-deploy prod $tag first"
+    done
+    git -C "$REPO" merge-base --is-ancestor "$commit" master || die "$tag is not on master"
+    run=""; [ "${2:-}" = "--dry-run" ] && run=echo
+    $run git -C "$REPO" push origin master
+    $run git -C "$REPO" push origin "$tag"
+    ;;
+
+""|-h|--help|help)
+    sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+
+*)
+    die "unknown command '$cmd' (see: prism-deploy --help)"
+    ;;
+esac
