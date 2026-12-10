@@ -693,49 +693,63 @@ class BaseTab(ABC):
                 shot_groups[shot_number] = []
             shot_groups[shot_number].append((entry, param_value))
 
-        valid_entries = []
+        # Each timepoint uses the nearest EFIT slice, however far away it is.
+        # Timepoints whose nearest slice is farther than the tree's own slice
+        # interval (a gap in the EFIT run, or a time outside its range) are
+        # collected and shown in a dialog so the user decides whether to map.
+        far_entries = []      # (entry, closest_time, dt_ms, interval_ms)
+        failed_shots = []     # (shot_number, error message)
 
         for shot_number, entry_list in shot_groups.items():
             try:
                 print(f"[EFIT] Loading data for shot #{shot_number}...")
                 efit_data = self.efit_loader.load_efit_data(shot_number, efit_tree)
-
-                for entry, time_point in entry_list:
-                    if not (np.min(efit_data.time) <= time_point <= np.max(efit_data.time)):
-                        print(f"[EFIT]   Skipping {entry}: out of range")
-                        continue
-
-                    time_idx = np.argmin(np.abs(efit_data.time - time_point))
-                    closest_time = efit_data.time[time_idx]
-
-                    if abs(closest_time - time_point) > 0.05:
-                        print(f"[EFIT]   Skipping {entry}: No data within ±50ms")
-                        continue
-
-                    valid_entries.append(entry)
-
-                    self.efit_data[entry] = {
-                        'R': efit_data.radius,
-                        'psi_N': efit_data.psi_n[time_idx],
-                        'rho_pol': efit_data.rho_pol[time_idx],
-                        'rho_tor': efit_data.rho_tor[time_idx],
-                        'efit_tree': efit_tree,
-                        'efit_time': closest_time,
-                    }
-
-                    dt_ms = (closest_time - time_point) * 1e3
-                    print(f"[EFIT]   {entry} processed "
-                          f"({efit_tree} @ {closest_time:.4f}s, Δ{dt_ms:+.1f}ms)")
-
             except Exception as e:
                 print(f"[EFIT] Error: {str(e)}")
+                failed_shots.append((shot_number, str(e)))
+                continue
 
-        if len(valid_entries) != len(selected_entries):
-            missing = set(selected_entries) - set(valid_entries)
-            QMessageBox.critical(self.frame, "Incomplete EFIT Data",
-                               f"Missing EFIT data for:\n" + '\n'.join(['- ' + e for e in missing]))
+            efit_time = np.asarray(efit_data.time, dtype=float)
+            interval = float(np.median(np.diff(efit_time))) if len(efit_time) > 1 else 0.0
+
+            for entry, time_point in entry_list:
+                time_idx = int(np.argmin(np.abs(efit_time - time_point)))
+                closest_time = float(efit_time[time_idx])
+                dt_ms = (closest_time - time_point) * 1e3
+
+                self.efit_data[entry] = {
+                    'R': efit_data.radius,
+                    'psi_N': efit_data.psi_n[time_idx],
+                    'rho_pol': efit_data.rho_pol[time_idx],
+                    'rho_tor': efit_data.rho_tor[time_idx],
+                    'efit_tree': efit_tree,
+                    'efit_time': closest_time,
+                }
+
+                far = abs(closest_time - time_point) > interval + 1e-9
+                if far:
+                    far_entries.append((entry, closest_time, dt_ms, interval * 1e3))
+                print(f"[EFIT]   {entry} processed "
+                      f"({efit_tree} @ {closest_time:.4f}s, Δ{dt_ms:+.1f}ms)"
+                      + (f"  <-- farther than slice interval {interval * 1e3:.1f}ms" if far else ""))
+
+        if failed_shots:
+            lines = [f"- #{shot}: {msg}" for shot, msg in failed_shots]
+            QMessageBox.critical(
+                self.frame, "EFIT Not Available",
+                f"No usable {efit_tree} data for:\n" + '\n'.join(lines)
+                + "\n\nChoose another EFIT tree, or remove these shots from Selected.")
             self.efit_data.clear()
             self.computed_efit_tree = None
+            print("[EFIT] Mapping cancelled")
+            print("=" * 50 + "\n")
+            return
+
+        if far_entries and not self._confirm_far_efit_slices(efit_tree, far_entries):
+            self.efit_data.clear()
+            self.computed_efit_tree = None
+            print("[EFIT] Mapping cancelled by user (EFIT slice too far from timepoint)")
+            print("=" * 50 + "\n")
             return
 
         self.computed_efit_tree = efit_tree
@@ -743,6 +757,35 @@ class BaseTab(ABC):
         self._enable_fitting_group(True)
         print("      EFIT Mapping Completed!")
         print("=" * 50 + "\n")
+
+    def _confirm_far_efit_slices(self, efit_tree, far_entries, max_lines=20):
+        """Ask whether to map timepoints whose nearest EFIT slice is farther
+        than the slice interval. ``far_entries``: (entry, efit_time_s, dt_ms,
+        interval_ms). Returns True to map anyway, False to cancel."""
+        def _interval_txt(ms):
+            return f"{ms:.1f} ms" if ms > 0 else "only one slice"
+
+        # Shots can differ in slice interval: show it per line in that case
+        per_line = len({round(f[3], 3) for f in far_entries}) > 1
+        lines = [f"{entry}:  {efit_tree} @ {t_efit:.4f} s  (Δ {dt_ms:+.1f} ms"
+                 + (f", interval {_interval_txt(iv)})" if per_line else ")")
+                 for entry, t_efit, dt_ms, iv in far_entries[:max_lines]]
+        if len(far_entries) > max_lines:
+            lines.append(f"... and {len(far_entries) - max_lines} more")
+        interval_txt = ("see each line" if per_line
+                        else _interval_txt(far_entries[0][3]))
+
+        box = QMessageBox(self.frame)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("EFIT Slice Far From Timepoint")
+        box.setText(
+            f"{len(far_entries)} timepoint(s) have no {efit_tree} slice within "
+            f"the slice interval ({interval_txt}).\n"
+            f"The nearest slice would be used instead:\n\n" + '\n'.join(lines)
+            + "\n\nMap with these slices anyway?")
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.setDefaultButton(QMessageBox.No)
+        return box.exec() == QMessageBox.Yes
 
     @abstractmethod
     def _parse_entry_for_efit(self, entry):

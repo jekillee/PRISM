@@ -10,6 +10,7 @@ User-visible changes in each PRISM release. Implementation details are in the gi
 
 ### Changed
 - **EFIT Mapping** (Ion/Electron/MSE Profile) is 7–15× faster. For example, efit01 on #23879 takes 0.7 s instead of 9.1 s. Results are unchanged.
+- **EFIT Mapping** no longer refuses timepoints more than 50 ms from an EFIT slice. If the nearest slice is farther than the tree's slice interval, a dialog lists those timepoints and asks whether to map anyway. If a tree has no usable data for a shot (e.g. efit01 on #7326), the dialog says why.
 
 ## [2.6.6] - 2026-08-21
 
